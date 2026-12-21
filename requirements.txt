@@ -1,0 +1,1 @@
+# Pinned dependencies will be added when the MCP server and agent packages are installed.
