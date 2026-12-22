@@ -1,8 +1,10 @@
 """Entrypoint for `python -m server` (runs the MCP server over stdio)."""
 
+from server.app import mcp
+
 
 def main() -> None:
-    raise NotImplementedError("MCP server will be implemented in Day 2.")
+    mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":
