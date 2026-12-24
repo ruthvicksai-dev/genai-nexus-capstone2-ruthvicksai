@@ -53,24 +53,33 @@ def _clean_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _parse_tool_result(result: Any) -> Any:
-    """Convert an MCP CallToolResult into plain Python data or text."""
-    parts: list[str] = []
-    for item in getattr(result, "content", []) or []:
-        text = getattr(item, "text", None)
-        if text is not None:
-            parts.append(text)
-    if not parts:
-        return {"is_error": bool(getattr(result, "is_error", False)), "content": None}
+    """Convert an MCP CallToolResult into plain Python data or text.
 
-    combined = "\n".join(parts)
-    try:
-        parsed = json.loads(combined)
-    except json.JSONDecodeError:
-        parsed = combined
+    In mcp 2.x, list-returning tools emit one TextContent per item (and an
+    empty `content` list when the result is `[]`). Parsing each item
+    individually preserves real Python lists for log capping and safety checks.
+    """
+    raw_items = [
+        item.text
+        for item in (getattr(result, "content", []) or [])
+        if getattr(item, "text", None) is not None
+    ]
+    is_error = bool(getattr(result, "is_error", False))
 
-    if getattr(result, "is_error", False):
-        return {"error": parsed}
-    return parsed
+    if not raw_items:
+        return {"error": "Tool returned an error with no details."} if is_error else []
+
+    parsed_items: list[Any] = []
+    for text in raw_items:
+        try:
+            parsed_items.append(json.loads(text))
+        except json.JSONDecodeError:
+            parsed_items.append(text)
+
+    value: Any = parsed_items[0] if len(parsed_items) == 1 else parsed_items
+    if is_error:
+        return {"error": value}
+    return value
 
 
 class OpsMCPClient:
