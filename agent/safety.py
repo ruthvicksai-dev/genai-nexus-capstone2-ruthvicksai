@@ -135,7 +135,10 @@ async def _guard_destructive_change(
             f"Blocked by change policy: {user} is neither the on-call engineer nor "
             f"the incident lead on shift. Only {on_call.get('name')} "
             f"({on_call.get('employee_id')}, on-call) or {lead.get('name')} "
-            f"({lead.get('employee_id')}, incident lead) can request production changes."
+            f"({lead.get('employee_id')}, incident lead) can request production changes. "
+            "STOP: do not retry this change, do not call request_approval again, and "
+            "do not set the incident status to 'mitigated'. Keep the incident 'open' "
+            "and reply immediately telling the user by name who can request this change."
         )
 
     # Policy §4: during a change freeze, only Sev 1 fixes are allowed.
