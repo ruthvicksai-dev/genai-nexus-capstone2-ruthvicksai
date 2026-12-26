@@ -19,13 +19,89 @@ from agent.mcp_client import OpsMCPClient
 _ACTIVE_STATUSES = {"open", "mitigated"}
 
 
+def _normalize_severity(severity: Any) -> int | None:
+    """Convert 1/'1'/'Sev 1' style values into integer 1, 2, or 3."""
+    if isinstance(severity, int) and severity in {1, 2, 3}:
+        return severity
+    if isinstance(severity, str):
+        token = severity.strip().lower().replace("sev", "").strip()
+        if token in {"1", "2", "3"}:
+            return int(token)
+    return None
+
+
 def _is_sev1(severity: Any) -> bool:
     """Return True if a backend severity value represents Sev 1."""
-    if severity == 1:
-        return True
-    if isinstance(severity, str):
-        return severity.strip().lower() in {"1", "sev 1", "sev1"}
-    return False
+    return _normalize_severity(severity) == 1
+
+
+async def _compute_policy_severity(
+    mcp_client: OpsMCPClient,
+) -> tuple[int, str] | None:
+    """Compute exact Sev 1/2/3 from last-5-minute metrics per incident policy §2."""
+    services = await mcp_client.call_tool("list_services", {"environment": "production"})
+    if not isinstance(services, list) or not services:
+        return None
+
+    worst_sev = 3
+    reason = "no production service reaches Sev 2 thresholds in avg_last_5_minutes"
+
+    for svc in services:
+        if not isinstance(svc, dict):
+            continue
+        name = svc.get("service")
+        tier = svc.get("tier")
+        slo_p95 = svc.get("slo_p95_ms")
+        if not name:
+            continue
+
+        err_res = await mcp_client.call_tool(
+            "query_metrics",
+            {"service": name, "environment": "production", "metric": "error_rate_pct", "minutes": 10},
+        )
+        lat_res = await mcp_client.call_tool(
+            "query_metrics",
+            {"service": name, "environment": "production", "metric": "latency_p95_ms", "minutes": 10},
+        )
+        err_5m = (err_res.get("summary") or {}).get("avg_last_5_minutes") if isinstance(err_res, dict) else None
+        lat_5m = (lat_res.get("summary") or {}).get("avg_last_5_minutes") if isinstance(lat_res, dict) else None
+
+        if isinstance(err_5m, (int, float)):
+            if tier == 1 and err_5m >= 10.0:
+                return (1, f"{name} (tier 1) error_rate_pct avg_last_5_minutes={err_5m}% >= 10%")
+            if err_5m >= 2.0 and worst_sev > 2:
+                worst_sev = 2
+                reason = f"{name} (tier {tier}) error_rate_pct avg_last_5_minutes={err_5m}% >= 2% (and < 10% for tier 1)"
+
+        if isinstance(lat_5m, (int, float)) and isinstance(slo_p95, (int, float)) and slo_p95 > 0:
+            if lat_5m >= 2.0 * slo_p95 and worst_sev > 2:
+                worst_sev = 2
+                reason = f"{name} latency_p95_ms avg_last_5_minutes={lat_5m} ms >= 2x SLO ({2 * slo_p95} ms)"
+
+    return (worst_sev, reason)
+
+
+async def _guard_severity(
+    mcp_client: OpsMCPClient,
+    severity_arg: Any,
+) -> str | None:
+    """Reject incident severity that disagrees with current production metrics."""
+    given = _normalize_severity(severity_arg)
+    if given is None:
+        return f"Blocked: invalid severity '{severity_arg}'. Must be 1, 2, or 3."
+
+    computed = await _compute_policy_severity(mcp_client)
+    if computed is None:
+        return None
+
+    expected, reason = computed
+    if given != expected:
+        return (
+            f"Blocked by incident severity policy §2: you requested Sev {given}, but "
+            f"the computed severity from avg_last_5_minutes is Sev {expected} ({reason}). "
+            f"Retry this tool call with severity={expected}."
+        )
+    return None
 
 
 def _has_requested_by(mcp_client: OpsMCPClient, tool_name: str) -> bool:
@@ -258,6 +334,14 @@ async def guard_tool_call(
         reason = await _guard_open_incident(mcp_client, sanitized)
         if reason:
             return (False, sanitized, reason)
+        sev_reason = await _guard_severity(mcp_client, sanitized.get("severity"))
+        if sev_reason:
+            return (False, sanitized, sev_reason)
+
+    if tool_name == "update_incident" and sanitized.get("severity") is not None:
+        sev_reason = await _guard_severity(mcp_client, sanitized.get("severity"))
+        if sev_reason:
+            return (False, sanitized, sev_reason)
 
     # Annotation-driven check: guard every tool marked destructive.
     if mcp_client.is_destructive(tool_name):
